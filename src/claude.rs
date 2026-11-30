@@ -32,7 +32,7 @@ pub const CHILD_STALL_MS: i64 = 10 * 60 * 1000;
 const HEAD_LEN: usize = 1024;
 const ASSISTANT_MARKER: &[u8] = br#""role":"assistant""#;
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ClaudeState {
     files: HashMap<PathBuf, FileState>,
 }
@@ -41,6 +41,8 @@ pub struct ClaudeState {
 struct FileState {
     cursor: Cursor,
     finished: bool,
+    #[serde(default)]
+    lifecycle_version: u8,
 }
 
 pub struct ClaudeAdapter {
@@ -135,6 +137,12 @@ impl ClaudeAdapter {
             }
             keep.insert(path.clone());
             let file = self.state.files.entry(path.clone()).or_default();
+            // Rebuild lifecycle state once after upgrading the old metadata-reset rule.
+            if file.lifecycle_version != 1 {
+                file.cursor = Cursor::default();
+                file.finished = false;
+                file.lifecycle_version = 1;
+            }
             if file.cursor.unchanged(&meta) {
                 continue;
             }
@@ -145,7 +153,7 @@ impl ClaudeAdapter {
                 |head| tail::contains(head, ASSISTANT_MARKER),
                 |line| match line {
                     Line::Wanted(bytes) => parse_line(bytes, window_start, &mut usage, &mut file.finished, &mut c),
-                    Line::Other => file.finished = false,
+                    Line::Other => {},
                     Line::Oversize => c.oversize += 1,
                 },
             );
@@ -262,13 +270,16 @@ fn parse_line(bytes: &[u8], window_start: i64, usage: &mut Vec<UsageRecord>, fin
         return;
     };
     if record.kind.as_deref() != Some("assistant") {
-        *finished = false;
         return;
     }
     let Some(message) = record.message else {
         c.missing_fields += 1;
         return;
     };
+    // Synthetic placeholders and bookkeeping do not start a new agent turn.
+    if message.model.as_deref() == Some("<synthetic>") {
+        return;
+    }
     *finished = matches!(
         message.stop_reason.as_deref(),
         Some("end_turn" | "stop_sequence" | "max_tokens" | "refusal")
@@ -353,6 +364,32 @@ mod tests {
         let counts = r.agents.unwrap();
         assert_eq!((counts.running, counts.waiting, counts.idle), (2 + 2 + 1, 1, 2));
         assert_canary_free(&format!("{r:?}"));
+    }
+
+    #[test]
+    fn finished_children_stay_finished_after_bookkeeping_and_restart() {
+        let home = temp_home("claude-finished-metadata");
+        let mut probe = FakeProbe::default();
+        claude_registry(&home, 101, "s-live", "idle", START);
+        probe.starts.insert(101, START);
+        let path = claude_child(&home, "s-live", "agent-done", NOW - 1_000, true);
+        let mut a = adapter(&home);
+        assert_eq!(a.poll(&probe, NOW, 0).agents.unwrap().running, 0);
+        append(&path, "{\"type\":\"progress\"}\n");
+        append(&path, &claude_synthetic("2026-10-02T18:00:03Z"));
+        set_mtime(&path, NOW);
+        assert_eq!(a.poll(&probe, NOW, 0).agents.unwrap().running, 0);
+        let mut state = a.state().clone();
+        // Simulate a saved state from the buggy version.
+        for file in state.files.values_mut() {
+            file.lifecycle_version = 0;
+            file.finished = false;
+        }
+        let mut a = ClaudeAdapter::new(home, Some(state));
+        assert_eq!(a.poll(&probe, NOW, 0).agents.unwrap().running, 0);
+        append(&path, &claude_assistant("resumed", "resumed-request", "2026-10-02T18:00:04Z", (1, 0, 0, 1), Some("tool_use")));
+        set_mtime(&path, NOW + 1_000);
+        assert_eq!(a.poll(&probe, NOW + 1_000, 0).agents.unwrap().running, 1);
     }
 
     #[test]
