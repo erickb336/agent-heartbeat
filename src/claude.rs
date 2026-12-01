@@ -76,6 +76,15 @@ struct Message {
     model: Option<String>,
     stop_reason: Option<String>,
     usage: Option<Usage>,
+    #[serde(default)]
+    content: Vec<ContentBlock>,
+}
+
+#[derive(Deserialize)]
+struct ContentBlock {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -138,10 +147,10 @@ impl ClaudeAdapter {
             keep.insert(path.clone());
             let file = self.state.files.entry(path.clone()).or_default();
             // Rebuild lifecycle state once after upgrading the old metadata-reset rule.
-            if file.lifecycle_version != 1 {
+            if file.lifecycle_version != 2 {
                 file.cursor = Cursor::default();
                 file.finished = false;
-                file.lifecycle_version = 1;
+                file.lifecycle_version = 2;
             }
             if file.cursor.unchanged(&meta) {
                 continue;
@@ -283,11 +292,11 @@ fn parse_line(bytes: &[u8], window_start: i64, usage: &mut Vec<UsageRecord>, fin
     *finished = matches!(
         message.stop_reason.as_deref(),
         Some("end_turn" | "stop_sequence" | "max_tokens" | "refusal")
-    );
+    ) || message.content.iter().any(|block| {
+        block.kind.as_deref() == Some("tool_use")
+            && block.name.as_deref() == Some("SubagentHandback")
+    });
     let Some(u) = message.usage else { return };
-    if message.model.as_deref() == Some("<synthetic>") {
-        return; // Local placeholder messages report zero usage.
-    }
     let (Some(id), Some(request_id), Some(at_ms), Some(input), Some(output)) = (
         message.id.as_deref(),
         record.request_id.as_deref(),
@@ -390,6 +399,40 @@ mod tests {
         append(&path, &claude_assistant("resumed", "resumed-request", "2026-10-02T18:00:04Z", (1, 0, 0, 1), Some("tool_use")));
         set_mtime(&path, NOW + 1_000);
         assert_eq!(a.poll(&probe, NOW + 1_000, 0).agents.unwrap().running, 1);
+    }
+
+    #[test]
+    fn handback_finishes_child_and_upgrade_repairs_saved_running_state() {
+        let home = temp_home("claude-handback");
+        let mut probe = FakeProbe::default();
+        claude_registry(&home, 101, "s-live", "idle", START);
+        probe.starts.insert(101, START);
+        let path = claude_child(&home, "s-live", "agent-handback", NOW, false);
+        let mut a = adapter(&home);
+        assert_eq!(a.poll(&probe, NOW, 0).agents.unwrap().running, 1);
+        let mut record: serde_json::Value = serde_json::from_str(&claude_assistant(
+            "done", "done-request", "2026-10-02T18:00:04Z", (1, 0, 0, 1), Some("tool_use")
+        )).unwrap();
+        record["message"]["content"] = serde_json::json!([
+            {"type":"tool_use", "name":"SubagentHandback", "input":{"text":CANARY}}
+        ]);
+        append(&path, &(record.to_string() + "\n"));
+        append(&path, "{\"type\":\"attachment\"}\n");
+        set_mtime(&path, NOW + 1_000);
+        let r = a.poll(&probe, NOW + 1_000, 0);
+        assert_eq!(r.agents.unwrap().running, 0);
+        assert_canary_free(&format!("{r:?}"));
+        assert_no_content(&serde_json::to_string(a.state()).unwrap());
+        let mut state = a.state().clone();
+        for file in state.files.values_mut() {
+            file.lifecycle_version = 1;
+            file.finished = false;
+        }
+        let mut a = ClaudeAdapter::new(home, Some(state));
+        assert_eq!(a.poll(&probe, NOW + 1_000, 0).agents.unwrap().running, 0);
+        append(&path, &claude_assistant("resume", "resume-request", "2026-10-02T18:00:05Z", (1, 0, 0, 1), Some("tool_use")));
+        set_mtime(&path, NOW + 2_000);
+        assert_eq!(a.poll(&probe, NOW + 2_000, 0).agents.unwrap().running, 1);
     }
 
     #[test]
