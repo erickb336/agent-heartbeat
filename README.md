@@ -47,7 +47,7 @@ flowchart LR
 
 - **Active agents.** An agent counts only while it runs a turn. Waiting for you, idle, or an open app does not count.
   - **Claude Code** keeps a registry of live sessions with a `busy`, `waiting`, `idle` or `shell` status. The tracker also checks the process start time, so a reused process ID cannot fool it.
-  - **Child agents** count while their own file shows a turn in progress.
+  - **Child agents** count while their own file shows a turn in progress. Terminal API errors, including usage limits, stop the count immediately; a later model response can start it again.
   - **Codex** records turn start and end events. The tracker counts a turn when it is the thread's latest and a live process holds the thread's lock.
 - **Tokens today.** Total = processed input (cached input included) + output (reasoning included), from one record per model request. Repeated and replayed records count once. "Today" is the calendar day in Seattle, with daylight saving.
 - **Freshness.** Each heartbeat carries a lease (`ttlSeconds`). The site shows Offline when the lease ends, or at once after a clean stop (lease 0).

@@ -68,6 +68,8 @@ struct Record {
     #[serde(rename = "requestId")]
     request_id: Option<String>,
     message: Option<Message>,
+    #[serde(default, rename = "isApiErrorMessage")]
+    is_api_error_message: bool,
 }
 
 #[derive(Deserialize)]
@@ -146,11 +148,11 @@ impl ClaudeAdapter {
             }
             keep.insert(path.clone());
             let file = self.state.files.entry(path.clone()).or_default();
-            // Rebuild lifecycle state once after upgrading the old metadata-reset rule.
-            if file.lifecycle_version != 2 {
+            // Rebuild lifecycle state once after upgrading transcript completion rules.
+            if file.lifecycle_version != 3 {
                 file.cursor = Cursor::default();
                 file.finished = false;
-                file.lifecycle_version = 2;
+                file.lifecycle_version = 3;
             }
             if file.cursor.unchanged(&meta) {
                 continue;
@@ -285,7 +287,15 @@ fn parse_line(bytes: &[u8], window_start: i64, usage: &mut Vec<UsageRecord>, fin
         c.missing_fields += 1;
         return;
     };
-    // Synthetic placeholders and bookkeeping do not start a new agent turn.
+    // Claude emits terminal API failures (including usage limits) as synthetic
+    // assistant messages. They end work without contributing token usage.
+    if record.is_api_error_message
+        && matches!(message.stop_reason.as_deref(), Some("end_turn" | "stop_sequence" | "max_tokens" | "refusal"))
+    {
+        *finished = true;
+        return;
+    }
+    // Other synthetic placeholders and bookkeeping do not start a new agent turn.
     if message.model.as_deref() == Some("<synthetic>") {
         return;
     }
@@ -433,6 +443,40 @@ mod tests {
         append(&path, &claude_assistant("resume", "resume-request", "2026-10-02T18:00:05Z", (1, 0, 0, 1), Some("tool_use")));
         set_mtime(&path, NOW + 2_000);
         assert_eq!(a.poll(&probe, NOW + 2_000, 0).agents.unwrap().running, 1);
+    }
+
+    #[test]
+    fn terminal_api_errors_stop_children_and_repair_cached_state() {
+        let home = temp_home("claude-rate-limit");
+        let mut probe = FakeProbe::default();
+        claude_registry(&home, 101, "s-live", "idle", START);
+        probe.starts.insert(101, START);
+        let path = claude_child(&home, "s-live", "agent-limited", NOW, false);
+        let mut a = adapter(&home);
+        assert_eq!(a.poll(&probe, NOW, 0).agents.unwrap().running, 1);
+        let mut error: serde_json::Value = serde_json::from_str(&claude_synthetic("2026-10-02T18:00:03Z")).unwrap();
+        error["isApiErrorMessage"] = serde_json::json!(true);
+        error["error"] = serde_json::json!("rate_limit");
+        error["message"]["stop_reason"] = serde_json::json!("stop_sequence");
+        append(&path, &(error.to_string() + "\n"));
+        set_mtime(&path, NOW + 1_000);
+        let r = a.poll(&probe, NOW + 1_000, 0);
+        assert_eq!(r.agents.unwrap().running, 0);
+        assert!(r.usage.is_empty(), "synthetic errors add no usage");
+        assert_canary_free(&format!("{r:?}"));
+        let mut state = a.state().clone();
+        for file in state.files.values_mut() {
+            file.lifecycle_version = 2;
+            file.finished = false;
+        }
+        let mut a = ClaudeAdapter::new(home, Some(state));
+        assert_eq!(a.poll(&probe, NOW + 1_000, 0).agents.unwrap().running, 0);
+        append(&path, &claude_synthetic("2026-10-02T18:00:04Z"));
+        set_mtime(&path, NOW + 2_000);
+        assert_eq!(a.poll(&probe, NOW + 2_000, 0).agents.unwrap().running, 0);
+        append(&path, &claude_assistant("resume", "resume-request", "2026-10-02T18:00:05Z", (1, 0, 0, 1), Some("tool_use")));
+        set_mtime(&path, NOW + 3_000);
+        assert_eq!(a.poll(&probe, NOW + 3_000, 0).agents.unwrap().running, 1);
     }
 
     #[test]
